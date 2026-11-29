@@ -93,3 +93,80 @@ class RelayTests(IsolatedAsyncioTestCase):
             snapshot = (await live.get("/api/v1/telemetry")).json()
         self.assertEqual(snapshot["source"], "ble")
         self.assertFalse(snapshot["readings"][0]["simulated"])
+
+    async def test_telemetry_history_filters_window_and_downsamples(self):
+        now = datetime.now(UTC)
+        old = (now - timedelta(minutes=25)).isoformat()
+        recent_one = (now - timedelta(minutes=8)).isoformat()
+        recent_two = (now - timedelta(minutes=2)).isoformat()
+        for measured_at, temp in ((old, 40.0), (recent_one, 55.0), (recent_two, 61.5)):
+            self.assertEqual((await self.post({
+                "sample_id": str(uuid4()), "probe_id": "probe-1", "measured_at": measured_at,
+                "simulated": True, "values": {"food_temperature": temp, "ambient_temperature": temp + 50},
+            })).status_code, 200)
+
+        # Only samples inside the requested 10-minute window appear; 25m-old sample is ignored.
+        ten_min = (await self.client.get("/api/v1/telemetry/history?window_seconds=600")).json()
+        self.assertEqual(len(ten_min["snapshots"]), 2)
+        temps = [
+            next(r["temperature_c"] for r in snap["readings"] if r["sensor_type"] == "food_core")
+            for snap in ten_min["snapshots"]
+        ]
+        self.assertEqual(temps, [55.0, 61.5])
+
+        # Widening to 1 hour includes the 25m-old sample; 5 minutes keeps only the 2m-old sample.
+        one_hour = (await self.client.get("/api/v1/telemetry/history?window_seconds=3600")).json()
+        self.assertEqual(len(one_hour["snapshots"]), 3)
+        five_min = (await self.client.get("/api/v1/telemetry/history?window_seconds=300")).json()
+        self.assertEqual(len(five_min["snapshots"]), 1)
+
+        # Live ble feed remains isolated from ble_simulator history.
+        async with self.client_for("ble") as live:
+            empty = (await live.get("/api/v1/telemetry/history?window_seconds=3600")).json()
+            self.assertEqual(empty["snapshots"], [])
+
+    async def test_telemetry_history_fills_up_to_four_missed_buckets_only(self):
+        # Align base to an even 2-second bucket boundary inside the last two minutes.
+        now_ts = int(datetime.now(UTC).timestamp()) // 2 * 2 - 90
+        # Buckets:
+        # 0 (10.0C) -> 2 (20.0C): 1 missed bucket (1 -> 10.0)
+        # 2 (20.0C) -> 5 (50.0C): 2 missed buckets (3 -> 20.0, 4 -> 50.0)
+        # 5 (50.0C) -> 9 (70.0C): 3 missed buckets, different ends (6,7,8 -> 60.0)
+        # 9 (70.0C) -> 13 (70.0C): 3 missed buckets, equal ends (10,11,12 -> 70.0)
+        # 13 (70.0C) -> 18 (90.0C): 4 missed buckets, different ends (14 -> 70.0, 15,16 -> 80.0, 17 -> 90.0)
+        # 18 (90.0C) -> 23 (90.0C): 4 missed buckets, equal ends (19,20,21,22 -> 90.0)
+        # 23 (90.0C) -> 29 (95.0C): 5 missed buckets (24..28 -> left empty)
+        samples = (
+            (0, 10.0), (2, 20.0), (5, 50.0), (9, 70.0),
+            (13, 70.0), (18, 90.0), (23, 90.0), (29, 95.0),
+        )
+        for bucket_offset, temp in samples:
+            measured_at = datetime.fromtimestamp(now_ts + bucket_offset * 2, UTC).isoformat()
+            self.assertEqual((await self.post({
+                "sample_id": str(uuid4()), "probe_id": "probe-1", "measured_at": measured_at,
+                "simulated": True, "values": {"food_temperature": temp},
+            })).status_code, 200)
+
+        history = (await self.client.get("/api/v1/telemetry/history?window_seconds=600")).json()
+        by_bucket = {
+            (int(datetime.fromisoformat(snap["observed_at"]).timestamp()) - now_ts) // 2:
+            snap["readings"][0]["temperature_c"]
+            for snap in history["snapshots"]
+        }
+        self.assertEqual(by_bucket, {
+            0: 10.0,
+            1: 10.0,  # 1 missed bucket filled from previous (bucket 0)
+            2: 20.0,
+            3: 20.0,  # first of 2 missed buckets filled from previous (bucket 2)
+            4: 50.0,  # second of 2 missed buckets filled from next (bucket 5)
+            5: 50.0,
+            6: 60.0, 7: 60.0, 8: 60.0,  # 3 missed buckets averaged between 50.0 and 70.0
+            9: 70.0,
+            10: 70.0, 11: 70.0, 12: 70.0,  # 3 missed buckets with equal ends
+            13: 70.0,
+            14: 70.0, 15: 80.0, 16: 80.0, 17: 90.0,  # 4 missed buckets: edges hold, middle averaged
+            18: 90.0,
+            19: 90.0, 20: 90.0, 21: 90.0, 22: 90.0,  # 4 missed buckets with equal ends
+            23: 90.0,
+            29: 95.0,  # 5 missed buckets (24..28) left empty
+        })
