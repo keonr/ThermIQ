@@ -50,10 +50,18 @@ produce four probes automatically.
   channel explicitly reported as missing. Decode device sentinels before
   sending values. At least one channel is required.
 - The latest view orders channels by measurement time. Readings older than 30
-  seconds are marked stale. Older samples remain stored. Historical queries and
-  retention policy are pending.
+  seconds are marked stale. Older samples remain stored unless
+  `THERMIQ_RELAY_RETENTION_HOURS` is set to prune expired relay samples.
 - The server accepts synthetic payloads only in `ble_simulator` mode. The hardware
   dashboard reads the separate hardware partition.
+- An optional integer `rssi_dbm` (`-127` to `20`) may be included alongside
+  `values` for relay link diagnostics, sourced from `NimBLEAdvertisedDevice::getRSSI()`
+  on the ATOM Lite. The default `m5stack-atom-relay` firmware omits it; build with
+  `-DTHERMIQ_RELAY_INCLUDE_RSSI` (or use `pio run -e m5stack-atom-relay-rssi`) to
+  include `rssi_dbm` in every relay POST. When `--debug storelog` is active, the
+  server automatically records `rssi_dbm` whenever present in the payload. Verified
+  on M5Stack ATOM Lite hardware with three CQ60 probes (`rssi_dbm` logged alongside
+  temperatures over a 2-minute `--debug storelog` capture).
 
 The published parser documents these decoded keys and the division of CQ60 readings
 between temperature and status packets. ThermIQ tests use synthetic payloads.
@@ -63,6 +71,25 @@ Start a cook from the dashboard in either relay mode to capture the latest
 relay feed about every two seconds. Session playback uses saved snapshots,
 while the relay database retains the raw accepted updates, including late
 arrivals. Use the same acquisition mode when restarting an active cook.
+
+## Debug raw telemetry capture and diagnostics
+
+Pass `--debug storelog` (or set `THERMIQ_DEBUG=storelog`) when starting the
+server to append every received relay sample, retry, rejection, and optional
+`rssi_dbm` to the gitignored local file `logs/raw_telemetry.jsonl` without
+recording credentials or tokens:
+
+```sh
+bash scripts/run_relay.sh --debug storelog
+```
+
+Use `--no-caddy` or `--detach` to manage Caddy separately, or pass
+`--debug storelog` directly to `apps/api/main.py` or `scripts/run_direct_ble.sh`.
+Inspect captured logs and per-probe signal gaps with:
+
+```sh
+python3 scripts/diagnose_raw_log.py --since 2m --raw --open
+```
 
 ## ATOM Lite bench scanner
 
@@ -105,3 +132,21 @@ The ATOM Lite can resolve a `.local` hostname over mDNS on the same
 multicast-capable LAN. Use the hostname from the server certificate in
 `RELAY_URL` and its issuing CA certificate in `RELAY_CA_PEM`. The firmware
 retains the hostname for TLS certificate verification.
+
+## Embedded and SD-card hosts (RAM relay buffer)
+
+On a Raspberry Pi or other SD-card host running Docker Compose behind a TLS
+reverse proxy such as Caddy, use `docker-compose.embedded.yml` to keep the
+high-frequency relay database (`relay.sqlite3`) in an in-memory `tmpfs` mount
+with a rolling 24-hour retention window while keeping cook sessions and
+equipment profiles (`sessions.sqlite3`) persisted on disk:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.embedded.yml up -d --build
+```
+
+To make `docker compose` use the embedded overlay automatically, add
+`COMPOSE_FILE=docker-compose.yml:docker-compose.embedded.yml` to `.env`.
+Override `THERMIQ_RELAY_RETENTION_HOURS` (default `24`) or `THERMIQ_RAM_SIZE`
+(default `128m`; `256m` recommended with `--debug storelog`) in `.env` as needed.
+
